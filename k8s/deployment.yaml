@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logistica-app
+  namespace: logistica-perf
+  labels:
+    app: logistica-app
+    version: "1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: logistica-app
+  template:
+    metadata:
+      labels:
+        app: logistica-app
+    spec:
+      containers:
+        - name: logistica-app
+          # Imagen construida localmente:
+          # docker build -t logistica-app:1.0 -f docker/Dockerfile .
+          image: logistica-app:1.0
+          imagePullPolicy: Never          # usa imagen local de Docker Desktop
+          ports:
+            - containerPort: 8080
+          env:
+            - name: JAVA_OPTS
+              value: "-Xms256m -Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200"
+            - name: LOGGING_LEVEL_ROOT
+              value: "WARN"
+            - name: LOGGING_LEVEL_EDU_UNISABANA
+              value: "INFO"
+          resources:
+            requests:
+              memory: "300Mi"
+              cpu: "250m"
+            limits:
+              memory: "600Mi"
+              cpu: "1000m"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 25
+            periodSeconds: 5
+            failureThreshold: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 40
+            periodSeconds: 10

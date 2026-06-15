@@ -1,0 +1,9 @@
+target/
+*.class
+perf/results/*.json
+perf/results/*.csv
+!perf/results/.gitkeep
+.DS_Store
+**/.DS_Store
+.idea/
+*.iml

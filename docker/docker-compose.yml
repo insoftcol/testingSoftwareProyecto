@@ -1,0 +1,67 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# logistica-integracion — Stack completo para pruebas de rendimiento
+#
+# Uso rápido:
+#   docker compose up --build -d app       # levantar API
+#   docker compose run --rm k6 run /scripts/baseline_test.js
+#   docker compose run --rm k6 run /scripts/load_test.js
+#
+# Para guardar resultados JSON:
+#   docker compose run --rm k6 run \
+#     --out json=/results/load.json /scripts/load_test.js
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ──────────────────────────
+  # API REST — logistica
+  # ──────────────────────────
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: logistica-app
+    ports:
+      - "8080:8080"
+    environment:
+      JAVA_OPTS: "-Xms256m -Xmx512m -XX:+UseG1GC"
+      SPRING_H2_CONSOLE_ENABLED: "false"
+      LOGGING_LEVEL_ROOT: "WARN"
+      LOGGING_LEVEL_EDU_UNISABANA: "INFO"
+    networks:
+      - perf-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    restart: on-failure
+
+  # ──────────────────────────
+  # k6 — runner de pruebas
+  # Uso: docker compose run k6 run /scripts/<test>.js
+  # ──────────────────────────
+  k6:
+    image: grafana/k6:latest
+    container_name: logistica-k6
+    volumes:
+      - ./perf/scripts:/scripts:ro
+      - ./perf/data:/data:ro
+      - ./perf/results:/results
+    environment:
+      BASE_URL: "http://app:8080"
+      K6_NO_USAGE_REPORT: "true"
+    networks:
+      - perf-net
+    depends_on:
+      app:
+        condition: service_healthy
+    profiles:
+      - testing     # no arranca con "docker compose up"
+
+networks:
+  perf-net:
+    driver: bridge

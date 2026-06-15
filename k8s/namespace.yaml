@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: logistica-perf
+  labels:
+    project: testing-validacion
+    course: tyvs-2026
