@@ -1,0 +1,191 @@
+name: CI — Pruebas de Rendimiento (k6)
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'logistica-integracion/src/**'
+      - 'perf/scripts/**'
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Escenario a ejecutar'
+        required: true
+        default: 'baseline'
+        type: choice
+        options:
+          - baseline
+          - load
+          - stress
+          - spike
+          - soak
+          - regression
+          - all
+
+# ─── Variables de entorno globales ─────────────────────────────────────────────
+env:
+  JAVA_VERSION: '17'
+  MAVEN_VERSION: '3.8.7'
+  K6_VERSION: 'latest'
+  # SLOs que bloquean el merge
+  SLO_P95_MS: '200'
+  SLO_ERROR_RATE: '0.01'
+
+jobs:
+
+  # ─── Job 1: Compilar y levantar la aplicación ──────────────────────────────
+  build-and-test:
+    name: Compilar logistica-integracion
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: logistica-integracion
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+
+      - name: Cache Maven
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+
+      - name: Compilar y ejecutar pruebas unitarias/integración
+        run: mvn clean verify -B
+
+      - name: Subir reporte JaCoCo
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-logistica-perf
+          path: logistica-integracion/target/site/jacoco/
+          retention-days: 7
+
+  # ─── Job 2: Prueba baseline (siempre corre — valida que el sistema ──────────
+  #            funciona correctamente antes de escenarios más exigentes)
+  perf-baseline:
+    name: Prueba Baseline
+    runs-on: ubuntu-latest
+    needs: build-and-test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+
+      - name: Levantar API en background
+        working-directory: logistica-integracion
+        run: |
+          mvn spring-boot:run -DskipTests &
+          APP_PID=$!
+          echo "APP_PID=$APP_PID" >> $GITHUB_ENV
+          echo "Esperando que la app inicie..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8080/actuator/health > /dev/null 2>&1; then
+              echo "✅ App lista en el intento $i"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Instalar k6
+        run: |
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update && sudo apt-get install -y k6
+
+      - name: Ejecutar Baseline Test
+        run: |
+          mkdir -p perf/results
+          k6 run \
+            --out json=perf/results/baseline_ci.json \
+            --summary-export=perf/results/baseline_ci_summary.json \
+            perf/scripts/baseline_test.js
+
+      - name: Subir resultados baseline
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-baseline-results
+          path: perf/results/
+          retention-days: 15
+
+  # ─── Job 3: Prueba de carga (Load Test) — solo en push a main/develop ───────
+  perf-load:
+    name: Prueba de Carga (Load Test)
+    runs-on: ubuntu-latest
+    needs: perf-baseline
+    if: github.event_name == 'push' || github.event.inputs.scenario == 'load' || github.event.inputs.scenario == 'all'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+
+      - name: Levantar API
+        working-directory: logistica-integracion
+        run: |
+          mvn spring-boot:run -DskipTests &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8080/actuator/health > /dev/null 2>&1 && break || sleep 2
+          done
+
+      - name: Instalar k6
+        run: |
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update && sudo apt-get install -y k6
+
+      - name: Ejecutar Load Test
+        run: |
+          mkdir -p perf/results
+          k6 run \
+            --out json=perf/results/load_ci.json \
+            --summary-export=perf/results/load_ci_summary.json \
+            perf/scripts/load_test.js
+
+      - name: Subir resultados load
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-load-results
+          path: perf/results/
+          retention-days: 15
+
+  # ─── Job 4: Status gate — required para merge ───────────────────────────────
+  perf-pipeline-status:
+    name: Pipeline Rendimiento — OK para merge
+    runs-on: ubuntu-latest
+    needs: [perf-baseline, perf-load]
+    if: always()
+
+    steps:
+      - name: Verificar estado del pipeline
+        run: |
+          if [[ "${{ needs.perf-baseline.result }}" == "success" && \
+                ("${{ needs.perf-load.result }}" == "success" || \
+                 "${{ needs.perf-load.result }}" == "skipped") ]]; then
+            echo "✅ Pipeline de rendimiento completado exitosamente"
+          else
+            echo "❌ Falló alguna prueba de rendimiento"
+            exit 1
+          fi
